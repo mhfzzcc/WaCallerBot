@@ -8,12 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"io/fs"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -56,14 +54,6 @@ const (
 	maxListMediaItems  = 30
 	maxTTSDrafts       = 20
 	ttsDraftTTL        = 30 * time.Minute
-
-	yuBaseURL      = "https://youtubeultra.com"
-	yuUserAgent    = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-	yuAcceptLang   = "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
-	yuSearchUA     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	yuPollInterval = 2 * time.Second
-	yuPollDeadline = 60 * time.Second
-	yuReqTimeout   = 20 * time.Second
 )
 
 type callMode string
@@ -94,46 +84,6 @@ var (
 	itagRe       = regexp.MustCompile(`[?&]itag=(\d+)`)
 	waRevRe      = regexp.MustCompile(`client_revision["']?\s*[:=]\s*(\d+)`)
 	startCode4   = []byte{0, 0, 0, 1}
-
-	yuVideoQuality = envOr("YU_VIDEO_QUALITY", "720")
-	yuAudioFormat  = envOr("YU_AUDIO_FORMAT", "m4a")
-
-	yuValidFormats = map[string]bool{
-		"mp4": true, "mp4-fast": true, "mp3": true, "m4a": true,
-		"webm": true, "av1": true, "video-only": true,
-	}
-	yuValidQualities = map[string]bool{
-		"144": true, "240": true, "360": true, "480": true,
-		"720": true, "1080": true, "1440": true, "2160": true, "best": true,
-	}
-
-	ytIDRe      = regexp.MustCompile(`^[a-zA-Z0-9_-]{11}$`)
-	ytPathRe    = regexp.MustCompile(`^/(?:shorts|live|embed)/([^/]+)`)
-	yuHostRe    = regexp.MustCompile(`(?i)^(?:ytx\.)?youtubeultra\.com$`)
-	htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-
-	yuNoRedirectClient = &http.Client{
-		Timeout: yuReqTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	yuMediaClient = &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > 3 {
-				return errors.New("terlalu banyak redirect")
-			}
-			if len(via) > 0 {
-				for _, h := range []string{"User-Agent", "Accept-Language", "Range"} {
-					if req.Header.Get(h) == "" && via[0].Header.Get(h) != "" {
-						req.Header.Set(h, via[0].Header.Get(h))
-					}
-				}
-			}
-			return nil
-		},
-	}
 
 	videoExts = map[string]bool{
 		".mp4": true, ".mkv": true, ".webm": true, ".mov": true,
@@ -223,7 +173,7 @@ func main() {
 		TimeFormat: "15:04:05",
 	}).Level(zerolog.InfoLevel).With().Timestamp().Logger()
 
-	for _, bin := range []string{"ffmpeg"} {
+	for _, bin := range []string{"ffmpeg", "yt-dlp", "node"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			logger.Warn().Str("bin", bin).Msg("Tool belum terdeteksi di PATH")
 		}
@@ -2656,7 +2606,7 @@ func (b *Bot) handleCallCommand(ctx context.Context, ev *events.Message, senderN
 			b.reply(ev.Info.Chat, fmt.Sprintf("Mengambil stream YouTube (%s): *%s*...", mode.label(), query))
 			res, err := resolveYouTube(ctx, query, mode == modeAudio)
 			if err != nil {
-				b.logger.Error().Err(err).Str("query", query).Str("mode", string(mode)).Msg("YouTubeUltra gagal")
+				b.logger.Error().Err(err).Str("query", query).Str("mode", string(mode)).Msg("yt-dlp gagal")
 				b.reply(ev.Info.Chat, fmt.Sprintf("Gagal ambil stream YouTube:\n%s", err.Error()))
 				return
 			}
@@ -2678,7 +2628,7 @@ func (b *Bot) handleCallCommand(ctx context.Context, ev *events.Message, senderN
 			b.reply(ev.Info.Chat, fmt.Sprintf("Mencari stream YouTube (%s): *%s*...", mode.label(), query))
 			res, err := resolveYouTube(ctx, query, mode == modeAudio)
 			if err != nil {
-				b.logger.Error().Err(err).Str("query", query).Str("mode", string(mode)).Msg("YouTubeUltra gagal")
+				b.logger.Error().Err(err).Str("query", query).Str("mode", string(mode)).Msg("yt-dlp gagal")
 				b.reply(ev.Info.Chat, fmt.Sprintf("Gagal ambil stream YouTube:\n%s", err.Error()))
 				return
 			}
@@ -2736,13 +2686,10 @@ func buildYTMediaSource(res *ytResult, logger zerolog.Logger, mode callMode) med
 		Str("title", res.Title).
 		Str("channel", res.Channel).
 		Str("duration", res.Duration).
-		Str("format", res.Format).
-		Str("quality", res.Quality).
-		Str("content_type", res.ContentType).
 		Int("url_count", len(res.URLs)).
 		Str("itags", extractItags(res.URLs)).
 		Str("url", res.WebpageURL).
-		Msg("YouTubeUltra stream siap")
+		Msg("yt-dlp stream siap")
 	return mediaSource{
 		urls:   res.URLs,
 		label:  label,
@@ -2878,17 +2825,17 @@ func (b *Bot) runVideoStream(ctx context.Context, sess *activeSession, notifyCha
 	audioMap := "0:a:0?"
 	if len(urls) >= 2 {
 		if isURL(urls[0]) {
-			args = append(args, "-user_agent", yuUserAgent, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
+			args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
 		}
 		args = append(args, "-probesize", "1M", "-analyzeduration", "1M", "-re", "-i", urls[0])
 		if isURL(urls[1]) {
-			args = append(args, "-user_agent", yuUserAgent, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
+			args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
 		}
 		args = append(args, "-probesize", "1M", "-analyzeduration", "1M", "-i", urls[1])
 		audioMap = "1:a:0?"
 	} else {
 		if isURL(urls[0]) {
-			args = append(args, "-user_agent", yuUserAgent, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
+			args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
 		}
 		args = append(args, "-re", "-i", urls[0])
 	}
@@ -2997,7 +2944,7 @@ func (b *Bot) runAudioStream(ctx context.Context, sess *activeSession, notifyCha
 
 	args := []string{"-hide_banner", "-loglevel", "warning", "-nostdin"}
 	if isURL(srcURL) {
-		args = append(args, "-user_agent", yuUserAgent, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
+		args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000")
 	}
 	args = append(args,
 		"-i", srcURL,
@@ -3181,65 +3128,27 @@ type ytSearchItem struct {
 }
 
 type ytResult struct {
-	Title       string
-	Channel     string
-	Duration    string
-	WebpageURL  string
-	Format      string
-	Quality     string
-	ContentType string
-	URLs        []string
+	Title      string
+	Channel    string
+	Duration   string
+	WebpageURL string
+	URLs       []string
 }
 
-type yuOembedResp struct {
-	Ok      bool          `json:"ok"`
-	Message string        `json:"message"`
-	Data    *yuOembedData `json:"data"`
-}
-
-type yuOembedData struct {
-	VideoID      string `json:"videoId"`
-	Title        string `json:"title"`
-	AuthorName   string `json:"authorName"`
-	AuthorURL    string `json:"authorUrl"`
-	ProviderName string `json:"providerName"`
-	ThumbnailURL string `json:"thumbnailUrl"`
-}
-
-type yuJobMeta struct {
-	Title    string          `json:"title"`
-	Channel  string          `json:"channel"`
-	Duration json.RawMessage `json:"duration"`
-}
-
-type yuJob struct {
-	ID             string          `json:"id"`
-	VideoID        string          `json:"videoId"`
-	State          string          `json:"state"`
-	Format         string          `json:"format"`
-	Quality        json.RawMessage `json:"quality"`
-	Extension      string          `json:"extension"`
-	DirectDownload bool            `json:"directDownload"`
-	Message        string          `json:"message"`
-	Metadata       yuJobMeta       `json:"metadata"`
-}
-
-type ytTextField struct {
-	SimpleText string `json:"simpleText"`
-	Runs       []struct {
-		Text string `json:"text"`
-	} `json:"runs"`
-}
-
-func (t ytTextField) text() string {
-	if s := strings.TrimSpace(t.SimpleText); s != "" {
-		return s
-	}
-	var b strings.Builder
-	for _, r := range t.Runs {
-		b.WriteString(r.Text)
-	}
-	return strings.TrimSpace(b.String())
+type ytInfo struct {
+	ID               string  `json:"id"`
+	Title            string  `json:"title"`
+	Uploader         string  `json:"uploader"`
+	Channel          string  `json:"channel"`
+	Duration         float64 `json:"duration"`
+	DurationString   string  `json:"duration_string"`
+	WebpageURL       string  `json:"webpage_url"`
+	URL              string  `json:"url"`
+	RequestedFormats []struct {
+		URL    string `json:"url"`
+		VCodec string `json:"vcodec"`
+		ACodec string `json:"acodec"`
+	} `json:"requested_formats"`
 }
 
 func searchKey(chat types.JID, senderNum string, senderJID types.JID) string {
@@ -3259,7 +3168,7 @@ func (b *Bot) handleVidSearch(ctx context.Context, ev *events.Message, senderNum
 	b.reply(ev.Info.Chat, fmt.Sprintf("Mencari 5 video teratas untuk *%s*...", query))
 	items, err := searchYouTube(ctx, query)
 	if err != nil {
-		b.logger.Error().Err(err).Str("query", query).Msg("YouTube search gagal")
+		b.logger.Error().Err(err).Str("query", query).Msg("yt-dlp search gagal")
 		b.reply(ev.Info.Chat, fmt.Sprintf("Gagal mencari video:\n%s", err.Error()))
 		return
 	}
@@ -3325,367 +3234,64 @@ func (b *Bot) handlePick(ctx context.Context, ev *events.Message, senderNum stri
 	b.handleCallCommand(ctx, ev, senderNum, newArgs, mode)
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
+func searchYouTube(ctx context.Context, query string) ([]ytSearchItem, error) {
+	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 
-func yuRequest(ctx context.Context, method, rawURL string, headers map[string]string, body []byte, maxRead int64, tries int) (int, http.Header, []byte, error) {
-	if tries < 1 {
-		tries = 1
-	}
-	if maxRead <= 0 {
-		maxRead = 256 * 1024
-	}
-	for i := 1; ; i++ {
-		var bodyReader io.Reader
-		if len(body) > 0 {
-			bodyReader = bytes.NewReader(body)
+	cmd := newYtDlpCmd(tctx,
+		"--flat-playlist",
+		"--no-warnings",
+		"--js-runtimes", "node",
+		"--remote-components", "ejs:github",
+		"-j",
+		"ytsearch5:"+query,
+	)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = err.Error()
 		}
-		req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		req.Header.Set("User-Agent", yuUserAgent)
-		req.Header.Set("Accept-Language", yuAcceptLang)
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-
-		resp, err := yuNoRedirectClient.Do(req)
-		if err != nil {
-			if ctx.Err() != nil || i >= tries {
-				return 0, nil, nil, err
-			}
-			if sleepErr := sleepCtx(ctx, time.Duration(i)*time.Second); sleepErr != nil {
-				return 0, nil, nil, sleepErr
-			}
-			continue
-		}
-
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, maxRead))
-		hdr := resp.Header.Clone()
-		_ = resp.Body.Close()
-
-		status := resp.StatusCode
-		if (status != 429 && status != 502 && status != 503 && status != 504) || i >= tries {
-			return status, hdr, data, nil
-		}
-
-		wait := time.Duration(i) * 1500 * time.Millisecond
-		if ra := strings.TrimSpace(hdr.Get("Retry-After")); ra != "" {
-			if sec, convErr := strconv.ParseFloat(ra, 64); convErr == nil && sec > 0 {
-				wait = time.Duration(sec * float64(time.Second))
-			}
-		}
-		if wait > 10*time.Second {
-			return status, hdr, data, nil
-		}
-		if sleepErr := sleepCtx(ctx, wait); sleepErr != nil {
-			return 0, nil, nil, sleepErr
-		}
-	}
-}
-
-func extractYTVideoID(input string) (string, error) {
-	raw := strings.TrimSpace(input)
-	if raw == "" {
-		return "", errors.New("url atau video id kosong")
-	}
-	if ytIDRe.MatchString(raw) {
-		return raw, nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", errors.New("url atau video id tidak valid")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", errors.New("protokol url tidak valid")
-	}
-	host := strings.ToLower(u.Hostname())
-	var id string
-	switch host {
-	case "youtu.be", "www.youtu.be":
-		parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-		if len(parts) > 0 {
-			id = parts[0]
-		}
-	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com":
-		if u.Path == "/watch" {
-			id = u.Query().Get("v")
-		} else if m := ytPathRe.FindStringSubmatch(u.Path); len(m) >= 2 {
-			id = m[1]
-		}
-	}
-	if ytIDRe.MatchString(id) {
-		return id, nil
-	}
-	return "", errors.New("url youtube tidak valid")
-}
-
-func rawToString(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
-		return ""
-	}
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		return strings.TrimSpace(str)
-	}
-	return strings.Trim(s, `"`)
-}
-
-func rawToFloat(raw json.RawMessage) float64 {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
-		return 0
-	}
-	var n float64
-	if err := json.Unmarshal(raw, &n); err == nil {
-		return n
-	}
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		if v, err := strconv.ParseFloat(strings.TrimSpace(str), 64); err == nil {
-			return v
-		}
-	}
-	return 0
-}
-
-func isJSONContentType(h http.Header) bool {
-	return strings.Contains(strings.ToLower(h.Get("Content-Type")), "json")
-}
-
-func extractHTMLTitle(body []byte) string {
-	m := htmlTitleRe.FindSubmatch(body)
-	if len(m) < 2 {
-		return ""
-	}
-	t := html.UnescapeString(string(m[1]))
-	return strings.TrimSpace(strings.Join(strings.Fields(t), " "))
-}
-
-func extractYUErrorMsg(body []byte, status int) string {
-	var msgResp struct {
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(body, &msgResp) == nil && strings.TrimSpace(msgResp.Message) != "" {
-		return strings.TrimSpace(msgResp.Message)
-	}
-	return fmt.Sprintf("HTTP %d", status)
-}
-
-func fetchYUOembed(ctx context.Context, videoID string) (*yuOembedData, error) {
-	watchURL := "https://www.youtube.com/watch?v=" + videoID
-	endpoint := yuBaseURL + "/api/oembed?url=" + url.QueryEscape(watchURL)
-	status, hdr, body, err := yuRequest(ctx, http.MethodGet, endpoint, map[string]string{
-		"Accept": "application/json",
-	}, nil, 256*1024, 3)
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("info: HTTP %d", status)
-	}
-	if !isJSONContentType(hdr) {
-		return nil, errors.New("info: response bukan JSON")
-	}
-	var resp yuOembedResp
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("info: JSON invalid (%w)", err)
-	}
-	if !resp.Ok || resp.Data == nil {
-		return nil, fmt.Errorf("info: %s", firstNonEmpty(resp.Message, "data kosong"))
-	}
-	return resp.Data, nil
-}
-
-func resolveYUDownloadURL(ctx context.Context, jobID string) (downloadURL, proxyURL, contentType string, err error) {
-	proxyURL = yuBaseURL + "/api/download/jobs/" + url.PathEscape(jobID) + "/file"
-	current := proxyURL
-
-	for hop := 0; hop < 5; hop++ {
-		parsed, parseErr := url.Parse(current)
-		if parseErr != nil {
-			return "", "", "", fmt.Errorf("resolve: url invalid (%w)", parseErr)
-		}
-		isUltra := strings.EqualFold(parsed.Scheme, "https") && yuHostRe.MatchString(parsed.Hostname())
-
-		if isUltra {
-			status, hdr, body, reqErr := yuRequest(ctx, http.MethodGet, current, map[string]string{
-				"Range": "bytes=0-15",
-			}, nil, 64*1024, 2)
-			if reqErr != nil {
-				return "", "", "", reqErr
-			}
-
-			if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && hdr.Get("Location") != "" {
-				loc, locErr := parsed.Parse(hdr.Get("Location"))
-				if locErr != nil {
-					return "", "", "", fmt.Errorf("resolve: redirect location invalid (%w)", locErr)
-				}
-				current = loc.String()
-				continue
-			}
-
-			ct := strings.TrimSpace(strings.Split(hdr.Get("Content-Type"), ";")[0])
-			ctLow := strings.ToLower(ct)
-			if strings.Contains(ctLow, "html") {
-				pageTitle := firstNonEmpty(extractHTMLTitle(body), "bukan file media")
-				return "", "", "", fmt.Errorf("resolve: server mengembalikan HTML (%s)", pageTitle)
-			}
-			if strings.Contains(ctLow, "json") {
-				return "", "", "", fmt.Errorf("resolve: server mengembalikan JSON (%s)", extractYUErrorMsg(body, status))
-			}
-
-			if status == http.StatusOK || status == http.StatusPartialContent {
-				return current, proxyURL, ct, nil
-			}
-			return "", "", "", fmt.Errorf("resolve: HTTP %d", status)
-		}
-
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
-		if reqErr != nil {
-			return "", "", "", reqErr
-		}
-		req.Header.Set("User-Agent", yuUserAgent)
-		req.Header.Set("Accept-Language", yuAcceptLang)
-		req.Header.Set("Range", "bytes=0-15")
-
-		resp, doErr := yuMediaClient.Do(req)
-		if doErr != nil {
-			return "", "", "", doErr
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-
-		ct := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			return "", "", "", fmt.Errorf("media: HTTP %d", resp.StatusCode)
-		}
-		ctLow := strings.ToLower(ct)
-		if !strings.HasPrefix(ctLow, "video/") && !strings.HasPrefix(ctLow, "audio/") {
-			return "", "", "", fmt.Errorf("media: content-type bukan video/audio (%s)", firstNonEmpty(ct, "kosong"))
-		}
-		return current, proxyURL, ct, nil
-	}
-
-	return "", "", "", errors.New("resolve: terlalu banyak redirect")
-}
-
-func extractYTInitialData(page string) string {
-	markers := []string{
-		"var ytInitialData = ",
-		`window["ytInitialData"] = `,
-		"window['ytInitialData'] = ",
-		"var ytInitialData=",
-	}
-	for _, marker := range markers {
-		idx := strings.Index(page, marker)
-		if idx < 0 {
-			continue
-		}
-		rest := strings.TrimLeft(page[idx+len(marker):], " \t\r\n")
-		if strings.HasPrefix(rest, "{") {
-			return rest
-		}
-	}
-	return ""
-}
-
-func parseYTSearchResults(rawJSON string, limit int) []ytSearchItem {
-	var root struct {
-		Contents struct {
-			TwoColumnSearchResultsRenderer struct {
-				PrimaryContents struct {
-					SectionListRenderer struct {
-						Contents []struct {
-							ItemSectionRenderer struct {
-								Contents []struct {
-									VideoRenderer *struct {
-										VideoID        string      `json:"videoId"`
-										Title          ytTextField `json:"title"`
-										OwnerText      ytTextField `json:"ownerText"`
-										LongBylineText ytTextField `json:"longBylineText"`
-										LengthText     ytTextField `json:"lengthText"`
-									} `json:"videoRenderer"`
-								} `json:"contents"`
-							} `json:"itemSectionRenderer"`
-						} `json:"contents"`
-					} `json:"sectionListRenderer"`
-				} `json:"primaryContents"`
-			} `json:"twoColumnSearchResultsRenderer"`
-		} `json:"contents"`
-	}
-	dec := json.NewDecoder(strings.NewReader(rawJSON))
-	if err := dec.Decode(&root); err != nil {
-		return nil
+		return nil, errors.New(msg)
 	}
 
 	var items []ytSearchItem
-	for _, sec := range root.Contents.TwoColumnSearchResultsRenderer.PrimaryContents.SectionListRenderer.Contents {
-		for _, c := range sec.ItemSectionRenderer.Contents {
-			vr := c.VideoRenderer
-			if vr == nil || !ytIDRe.MatchString(vr.VideoID) {
-				continue
-			}
-			ch := firstNonEmpty(vr.OwnerText.text(), vr.LongBylineText.text(), "-")
-			dur := firstNonEmpty(vr.LengthText.text(), "LIVE/?")
-			items = append(items, ytSearchItem{
-				Title:    firstNonEmpty(vr.Title.text(), "(Tanpa judul)"),
-				Channel:  ch,
-				Duration: dur,
-				URL:      "https://www.youtube.com/watch?v=" + vr.VideoID,
-			})
-			if len(items) >= limit {
-				return items
-			}
+	for _, line := range strings.Split(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
 		}
+		var info ytInfo
+		if err := json.Unmarshal([]byte(line), &info); err != nil {
+			continue
+		}
+		link := info.WebpageURL
+		if link == "" && isURL(info.URL) {
+			link = info.URL
+		}
+		if link == "" && info.ID != "" {
+			link = "https://www.youtube.com/watch?v=" + info.ID
+		}
+		if link == "" {
+			continue
+		}
+		ch := firstNonEmpty(info.Channel, info.Uploader, "-")
+		dur := info.DurationString
+		if dur == "" && info.Duration > 0 {
+			dur = fmtDuration(info.Duration)
+		}
+		if dur == "" {
+			dur = "LIVE/?"
+		}
+		items = append(items, ytSearchItem{
+			Title:    firstNonEmpty(info.Title, "(Tanpa judul)"),
+			Channel:  ch,
+			Duration: dur,
+			URL:      link,
+		})
 	}
-	return items
-}
-
-func searchYouTube(ctx context.Context, query string) ([]ytSearchItem, error) {
-	tctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-
-	searchURL := "https://www.youtube.com/results?search_query=" + url.QueryEscape(query) + "&hl=id&gl=ID"
-	req, err := http.NewRequestWithContext(tctx, http.MethodGet, searchURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", yuSearchUA)
-	req.Header.Set("Accept-Language", yuAcceptLang)
-
-	client := &http.Client{Timeout: 25 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("youtube search HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil {
-		return nil, err
-	}
-
-	rawJSON := extractYTInitialData(string(body))
-	if rawJSON == "" {
-		return nil, errors.New("ytInitialData tidak ditemukan di halaman pencarian YouTube")
-	}
-
-	items := parseYTSearchResults(rawJSON, 5)
 	if len(items) == 0 {
 		return nil, errors.New("tidak ada hasil ditemukan")
 	}
@@ -3693,165 +3299,120 @@ func searchYouTube(ctx context.Context, query string) ([]ytSearchItem, error) {
 }
 
 func resolveYouTube(ctx context.Context, query string, audioOnly bool) (*ytResult, error) {
-	var fallbackTitle, fallbackChannel, fallbackDur string
-	videoID, idErr := extractYTVideoID(query)
-	if idErr != nil {
-		if isURL(query) {
-			return nil, idErr
-		}
-		items, err := searchYouTube(ctx, query)
-		if err != nil {
-			return nil, fmt.Errorf("gagal mencari video %q: %w", query, err)
-		}
-		top := items[0]
-		videoID, idErr = extractYTVideoID(top.URL)
-		if idErr != nil {
-			return nil, fmt.Errorf("videoId hasil pencarian tidak valid: %w", idErr)
-		}
-		fallbackTitle = top.Title
-		fallbackChannel = top.Channel
-		if top.Duration != "LIVE/?" {
-			fallbackDur = top.Duration
-		}
+	src := query
+	if !isURL(query) {
+		src = "ytsearch1:" + query
 	}
-
-	requestedFormat := "mp4"
-	requestedQuality := strings.ToLower(strings.TrimSpace(yuVideoQuality))
-	if !yuValidQualities[requestedQuality] {
-		requestedQuality = "720"
-	}
+	formatSelector := "bestvideo[height<=720][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][ext=mp4]/18/best"
 	if audioOnly {
-		requestedFormat = strings.ToLower(strings.TrimSpace(yuAudioFormat))
-		if !yuValidFormats[requestedFormat] {
-			requestedFormat = "m4a"
-		}
-		requestedQuality = "best"
+		formatSelector = "bestaudio[ext=m4a]/bestaudio/best"
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	payload, err := json.Marshal(map[string]string{
-		"videoId": videoID,
-		"format":  requestedFormat,
-		"quality": requestedQuality,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	status, hdr, body, err := yuRequest(tctx, http.MethodPost, yuBaseURL+"/api/download/jobs", map[string]string{
-		"Content-Type": "application/json",
-		"Accept":       "application/json",
-		"Origin":       yuBaseURL,
-		"Referer":      yuBaseURL + "/id/",
-	}, payload, 256*1024, 3)
-	if err != nil {
-		return nil, fmt.Errorf("start: %w", err)
-	}
-	if status != http.StatusOK && status != http.StatusCreated && status != http.StatusAccepted {
-		return nil, fmt.Errorf("start: %s", extractYUErrorMsg(body, status))
-	}
-	if !isJSONContentType(hdr) {
-		return nil, errors.New("start: response bukan JSON")
-	}
-
-	var job yuJob
-	if err := json.Unmarshal(body, &job); err != nil {
-		return nil, fmt.Errorf("start: JSON invalid (%w)", err)
-	}
-	if strings.TrimSpace(job.ID) == "" {
-		return nil, errors.New("start: job id tidak ditemukan")
-	}
-
-	deadline := time.Now().Add(yuPollDeadline)
-	currentID := job.ID
-	for job.State == "preparing" {
-		if time.Now().After(deadline) {
-			return nil, errors.New("polling: waktu tunggu habis (maks 60 detik)")
-		}
-		if err := sleepCtx(tctx, yuPollInterval); err != nil {
-			return nil, err
-		}
-
-		pollURL := yuBaseURL + "/api/download/jobs/" + url.PathEscape(currentID)
-		pStatus, pHdr, pBody, pErr := yuRequest(tctx, http.MethodGet, pollURL, map[string]string{
-			"Accept":        "application/json",
-			"Cache-Control": "no-cache",
-		}, nil, 256*1024, 3)
-		if pErr != nil {
-			return nil, fmt.Errorf("polling: %w", pErr)
-		}
-		if pStatus != http.StatusOK {
-			return nil, fmt.Errorf("polling: %s", extractYUErrorMsg(pBody, pStatus))
-		}
-		if !isJSONContentType(pHdr) {
-			return nil, errors.New("polling: response bukan JSON")
-		}
-		var nextJob yuJob
-		if err := json.Unmarshal(pBody, &nextJob); err != nil {
-			return nil, fmt.Errorf("polling: JSON invalid (%w)", err)
-		}
-		job = nextJob
-		if strings.TrimSpace(job.ID) != "" {
-			currentID = job.ID
-		}
-	}
-
-	if job.State != "ready" {
-		return nil, fmt.Errorf("download: %s", firstNonEmpty(job.Message, "state "+job.State))
-	}
-
-	finalJobID := firstNonEmpty(job.ID, currentID)
-	var (
-		downloadURL string
-		contentType string
-		resolveErr  error
-		oembed      *yuOembedData
-		wg          sync.WaitGroup
+	cmd := newYtDlpCmd(tctx,
+		"-j",
+		"--no-playlist",
+		"--no-warnings",
+		"--js-runtimes", "node",
+		"--remote-components", "ejs:github",
+		"-f", formatSelector,
+		src,
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		var rErr error
-		downloadURL, _, contentType, rErr = resolveYUDownloadURL(tctx, finalJobID)
-		resolveErr = rErr
-	}()
-	go func() {
-		defer wg.Done()
-		if d, oErr := fetchYUOembed(tctx, videoID); oErr == nil {
-			oembed = d
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = err.Error()
 		}
-	}()
-	wg.Wait()
-
-	if resolveErr != nil {
-		return nil, resolveErr
+		return nil, errors.New(msg)
 	}
 
-	var oembedTitle, oembedAuthor string
-	if oembed != nil {
-		oembedTitle = oembed.Title
-		oembedAuthor = oembed.AuthorName
+	var info ytInfo
+	parsed := false
+	for _, line := range strings.Split(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &info); err == nil {
+			parsed = true
+			break
+		}
 	}
-	resVideoID := firstNonEmpty(job.VideoID, videoID)
-	durSec := rawToFloat(job.Metadata.Duration)
-	dur := ""
-	if durSec > 0 {
-		dur = fmtDuration(durSec)
+	if !parsed {
+		return nil, errors.New("gagal membaca metadata JSON dari yt-dlp")
 	}
-	actualQuality := rawToString(job.Quality)
-	actualFormat := firstNonEmpty(job.Extension, job.Format, requestedFormat)
 
+	var urls []string
+	if audioOnly {
+		if info.URL != "" {
+			urls = []string{info.URL}
+		} else {
+			for _, f := range info.RequestedFormats {
+				if f.URL != "" && f.ACodec != "" && f.ACodec != "none" {
+					urls = []string{f.URL}
+					break
+				}
+			}
+			if len(urls) == 0 {
+				for _, f := range info.RequestedFormats {
+					if f.URL != "" {
+						urls = []string{f.URL}
+						break
+					}
+				}
+			}
+		}
+	} else {
+		var vidURL, audURL string
+		var fallback []string
+		for _, f := range info.RequestedFormats {
+			if f.URL == "" {
+				continue
+			}
+			if f.VCodec != "" && f.VCodec != "none" && vidURL == "" {
+				vidURL = f.URL
+			} else if f.ACodec != "" && f.ACodec != "none" && audURL == "" {
+				audURL = f.URL
+			} else {
+				fallback = append(fallback, f.URL)
+			}
+		}
+		if vidURL != "" && audURL != "" {
+			urls = []string{vidURL, audURL}
+		} else if vidURL != "" {
+			urls = []string{vidURL}
+		} else if len(fallback) > 0 {
+			urls = fallback
+		} else if info.URL != "" {
+			urls = []string{info.URL}
+		}
+	}
+	if len(urls) == 0 {
+		return nil, errors.New("yt-dlp tidak mengembalikan URL stream")
+	}
+
+	link := info.WebpageURL
+	if link == "" && info.ID != "" {
+		link = "https://www.youtube.com/watch?v=" + info.ID
+	}
+	if link == "" {
+		link = query
+	}
+	dur := info.DurationString
+	if dur == "" && info.Duration > 0 {
+		dur = fmtDuration(info.Duration)
+	}
 	return &ytResult{
-		Title:       firstNonEmpty(job.Metadata.Title, oembedTitle, fallbackTitle, "(Tanpa judul)"),
-		Channel:     firstNonEmpty(job.Metadata.Channel, oembedAuthor, fallbackChannel, "-"),
-		Duration:    firstNonEmpty(dur, fallbackDur, "-"),
-		WebpageURL:  "https://www.youtube.com/watch?v=" + resVideoID,
-		Format:      actualFormat,
-		Quality:     actualQuality,
-		ContentType: contentType,
-		URLs:        []string{downloadURL},
+		Title:      firstNonEmpty(info.Title, "(Tanpa judul)"),
+		Channel:    firstNonEmpty(info.Channel, info.Uploader, "-"),
+		Duration:   firstNonEmpty(dur, "-"),
+		WebpageURL: link,
+		URLs:       urls,
 	}, nil
 }
 
@@ -4605,6 +4166,13 @@ func extractItags(urls []string) string {
 		}
 	}
 	return strings.Join(tags, ",")
+}
+
+func newYtDlpCmd(ctx context.Context, args ...string) *exec.Cmd {
+	if fi, err := os.Stat("cookies.txt"); err == nil && !fi.IsDir() && fi.Size() > 0 {
+		args = append([]string{"--cookies", "cookies.txt"}, args...)
+	}
+	return exec.CommandContext(ctx, "yt-dlp", args...)
 }
 
 // checkRegisteredWhatsApp memeriksa nomor mana saja yang terdaftar aktif di WhatsApp.
